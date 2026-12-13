@@ -216,7 +216,7 @@ export default {
       }
 
       try {
-        const endpoint = `https://${GEMINI_HOST}${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+        const endpoint = `wss://${GEMINI_HOST}${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
         const response = await fetch(endpoint, {
           headers: {
             Upgrade: 'websocket',
@@ -225,6 +225,7 @@ export default {
           }
         });
 
+        console.log(state.call.callId, 'Gemini upgrade response:', response.status, 'webSocket:', !!response.webSocket);
         if (response.status !== 101 || !response.webSocket) {
           throw new Error(`Gemini WebSocket upgrade failed: HTTP ${response.status}`);
         }
@@ -324,7 +325,11 @@ export default {
 
     server.addEventListener('message', async event => {
       if (typeof event.data !== 'string') {
-        const bytes = new Uint8Array(event.data);
+        let bytes;
+        if (event.data instanceof ArrayBuffer) bytes = new Uint8Array(event.data);
+        else if (ArrayBuffer.isView(event.data)) bytes = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
+        else if (event.data instanceof Blob) bytes = new Uint8Array(await event.data.arrayBuffer());
+        else bytes = new Uint8Array(0);
         const rms = pcmRms(bytes);
         if (state.aiSpeaking) {
           state.loudFrames = rms >= (Number(env.BARGE_IN_RMS) || 800) ? state.loudFrames + 1 : 0;
