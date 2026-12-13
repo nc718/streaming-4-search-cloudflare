@@ -209,123 +209,116 @@ export default {
     };
 
     const openGemini = async () => {
-      if (!env.GEMINI_API_KEY) { server.close(1011, 'AI service not configured'); return; }
+      if (!env.GEMINI_API_KEY) {
+        console.error('GEMINI_API_KEY is missing');
+        if (server.readyState === 1) server.close(1011, 'AI service not configured');
+        return;
+      }
+
       try {
-        const socket = connect({ hostname: GEMINI_HOST, port: 443 }, { secureTransport: 'on' });
-        const writer = socket.writable.getWriter();
-        state.socketWriter = writer;
-        const key = websocketKey();
-        const path = `${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-        await writer.write(new TextEncoder().encode(
-          `GET ${path} HTTP/1.1\r\nHost: ${GEMINI_HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\nOrigin: https://generativelanguage.googleapis.com\r\n\r\n`
-        ))
+        const endpoint = `https://${GEMINI_HOST}${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+        const response = await fetch(endpoint, {
+          headers: {
+            Upgrade: 'websocket',
+            Connection: 'Upgrade',
+            Origin: 'https://generativelanguage.googleapis.com'
+          }
+        });
 
-        let readBuffer = new Uint8Array(0);
-        let handshakeComplete = false;
-        const decoder = new TextDecoder();
-        const reader = socket.readable.getReader();
+        if (response.status !== 101 || !response.webSocket) {
+          throw new Error(`Gemini WebSocket upgrade failed: HTTP ${response.status}`);
+        }
 
-        const processFrames = async framesBuffer => {
-          let buffer = framesBuffer;
-          while (buffer.length >= 2) {
-            const first = buffer[0], second = buffer[1];
-            const fin = !!(first & 0x80);
-            const opcode = first & 0x0f;
-            const masked = !!(second & 0x80);
-            let offset = 2;
-            let length = second & 0x7f;
-            if (length === 126) {
-              if (buffer.length < 4) break;
-              length = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength).getUint16(2, false);
-              offset = 4;
-            } else if (length === 127) {
-              if (buffer.length < 10) break;
-              length = Number(new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength).getBigUint64(2, false));
-              offset = 10;
-            }
-            let mask;
-            if (masked) { if (buffer.length < offset + 4) break; mask = buffer.subarray(offset, offset + 4); offset += 4; }
-            if (buffer.length < offset + length) break;
-            let payload = buffer.slice(offset, offset + length);
-            if (masked) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
-            buffer = buffer.subarray(offset + length);
+        const gemini = response.webSocket;
+        gemini.accept();
+        state.geminiSocket = gemini;
 
-            if (opcode === 0x8) { state.geminiClosed = true; if (server.readyState === 1) server.close(1011, 'AI session closed'); return buffer; }
-            if (opcode === 0x9) { await writer.write(encodeWsFrame(payload, 0xA, true)); continue; }
-            if (opcode !== 0x1) continue;
+        gemini.addEventListener('message', async event => {
+          let message;
+          try {
+            const text = typeof event.data === 'string' ? event.data : await event.data.text();
+            message = JSON.parse(text);
+          } catch (error) {
+            console.error('invalid Gemini message:', error.message);
+            return;
+          }
 
-            let message;
-            try { message = JSON.parse(decoder.decode(payload)); } catch { continue; }
-            if (message.setupComplete) {
-              state.geminiReady = true;
-              await sendGeminiJson({
-                clientContent: {
-                  turns: [{ role: 'user', parts: [{ text: 'פתח את השיחה ואמור בדיוק: "שלום, איך אוכל לעזור לך היום?"' }] }],
-                  turnComplete: true
+          if (message.setupComplete) {
+            state.geminiReady = true;
+            console.log(state.call.callId, 'Gemini setup complete');
+            sendGeminiJson({
+              clientContent: {
+                turns: [{ role: 'user', parts: [{ text: 'פתח את השיחה ואמור בדיוק: "שלום, איך אוכל לעזור לך היום?"' }] }],
+                turnComplete: true
+              }
+            });
+            return;
+          }
+
+          if (message.toolCall) {
+            for (const call of message.toolCall.functionCalls || []) {
+              if (call.name !== 'search_web') continue;
+              let toolResponse;
+              try {
+                const query = typeof call.args?.query === 'string' ? call.args.query.trim() : '';
+                if (!query || query.length > 1000) throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
+                toolResponse = { results: await searchWebWithGroq(query, env) };
+              } catch (error) {
+                toolResponse = { error: error.message };
+              }
+              sendGeminiJson({
+                toolResponse: {
+                  functionResponses: [{ id: call.id, name: call.name, response: toolResponse }]
                 }
               });
             }
-            if (message.toolCall) {
-              for (const call of message.toolCall.functionCalls || []) {
-                if (call.name !== 'search_web') continue;
-                let response;
-                try {
-                  const query = typeof call.args?.query === 'string' ? call.args.query.trim() : '';
-                  if (!query || query.length > 1000) throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
-                  response = { results: await searchWebWithGroq(query, env) };
-                } catch (error) { response = { error: error.message }; }
-                await sendGeminiJson({ toolResponse: { functionResponses: [{ id: call.id, name: call.name, response }] } });
-              }
-            }
-            const serverContent = message.serverContent;
-            if (serverContent?.interrupted) clearPbx('Gemini detected caller interruption');
-            for (const part of serverContent?.modelTurn?.parts || []) {
-              if (state.droppingAudio) continue;
-              const inline = part.inlineData || part.inline_data;
-              if (!inline?.data) continue;
-              const pcm = base64ToBytes(inline.data);
-              const rate = Number(/rate=(\d+)/i.exec(inline.mimeType || inline.mime_type || '')?.[1]) || 24000;
-              const pcm8k = rate === 8000 ? pcm : pcm24kTo8k(pcm);
-              enqueuePbx(pcm8k);
-            }
-            if (serverContent?.turnComplete) state.droppingAudio = false;
           }
-          return buffer;
-        };
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          readBuffer = concatBytes(readBuffer, new Uint8Array(value));
-          if (!handshakeComplete) {
-            const marker = new TextDecoder().decode(readBuffer).indexOf('\r\n\r\n');
-            if (marker < 0) continue;
-            const statusBytes = readBuffer;
-            const headerText = new TextDecoder().decode(statusBytes.subarray(0, marker));
-            if (!/^HTTP\/1\.1 101/i.test(headerText)) throw new Error(`Gemini WebSocket handshake failed: ${headerText.split('\r\n')[0]}`);
-            readBuffer = readBuffer.subarray(marker + 4);
-            handshakeComplete = true;
-            const setupPayload = new TextEncoder().encode(JSON.stringify({
-              setup: {
-                model: `models/${env.GEMINI_LIVE_MODEL || 'gemini-4-live'}`,
-                generationConfig: {
-                  responseModalities: ['AUDIO'],
-                  speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.GEMINI_VOICE || 'Sadaltager' } } }
-                },
-                systemInstruction: { parts: [{ text: `${env.SYSTEM_INSTRUCTION || 'אתה עוזר קולי בעברית לשיחות טלפון. דבר בעברית טבעית ובצורה מכובדת.'}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web ולא להמציא תשובה.` }] },
-                tools: [{ functionDeclarations: [{ name: 'search_web', description: 'חיפוש מידע עדכני באינטרנט', parameters: { type: 'OBJECT', properties: { query: { type: 'STRING', description: 'שאילתת חיפוש' } }, required: ['query'] } }] }]
-              }
-            }));
-            await writer.write(encodeWsFrame(setupPayload, 0x1, true));
+          const serverContent = message.serverContent;
+          if (serverContent?.interrupted) clearPbx('Gemini detected caller interruption');
+
+          for (const part of serverContent?.modelTurn?.parts || []) {
+            if (state.droppingAudio) continue;
+            const inline = part.inlineData || part.inline_data;
+            if (!inline?.data) continue;
+            const pcm = base64ToBytes(inline.data);
+            const rate = Number(/rate=(\d+)/i.exec(inline.mimeType || inline.mime_type || '')?.[1]) || 24000;
+            const pcm8k = rate === 8000 ? pcm : pcm24kTo8k(pcm);
+            enqueuePbx(pcm8k);
           }
-          if (!handshakeComplete) continue;
-          readBuffer = await processFrames(readBuffer);
-        }
+
+          if (serverContent?.turnComplete) state.droppingAudio = false;
+          if (message.error) console.error(state.call.callId, 'Gemini Live error:', JSON.stringify(message.error));
+        });
+
+        gemini.addEventListener('close', event => {
+          state.geminiReady = false;
+          state.geminiClosed = true;
+          console.log(state.call.callId, 'Gemini WebSocket closed', event.code, event.reason);
+          if (server.readyState === 1 && !state.call.closing) {
+            server.close(1011, 'AI session closed');
+          }
+        });
+
+        gemini.addEventListener('error', () => {
+          console.error(state.call.callId, 'Gemini WebSocket error');
+          if (server.readyState === 1) server.close(1011, 'AI session failed');
+        });
+
+        gemini.send(JSON.stringify({
+          setup: {
+            model: `models/${env.GEMINI_LIVE_MODEL || 'gemini-4-live'}`,
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: env.GEMINI_VOICE || 'Sadaltager' } } }
+            },
+            systemInstruction: { parts: [{ text: `${env.SYSTEM_INSTRUCTION || 'אתה עוזר קולי בעברית לשיחות טלפון. דבר בעברית טבעית ובצורה מכובדת.'}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web ולא להמציא תשובה.` }] },
+            tools: [{ functionDeclarations: [{ name: 'search_web', description: 'חיפוש מידע עדכני באינטרנט', parameters: { type: 'OBJECT', properties: { query: { type: 'STRING', description: 'שאילתת חיפוש' } }, required: ['query'] } }] }]
+          }
+        }));
       } catch (error) {
-        console.error('Gemini WebSocket error:', error.message);
+        console.error(state.call.callId, 'Gemini WebSocket error:', error.message);
         if (server.readyState === 1) server.close(1011, 'AI session failed');
-      } finally {
-        state.geminiReady = false;
       }
     };
 
@@ -349,11 +342,18 @@ export default {
         await sendGeminiJson({ clientContent: { turns: [{ role: 'user', parts: [{ text: `המתקשר הקיש את המקש ${String(message.digit || '').slice(0, 1)}.` }] }], turnComplete: true } });
       } else if (message.type === 'hangup') {
         state.call.closing = true;
+        if (state.geminiSocket && state.geminiSocket.readyState === 1) state.geminiSocket.close(1000, 'Call ended');
         if (server.readyState === 1) server.close(1000, 'Call ended');
       }
     });
 
-    server.addEventListener('close', () => { state.call.closing = true; if (state.timer) clearInterval(state.timer); });
+    server.addEventListener('close', () => {
+      state.call.closing = true;
+      if (state.timer) clearInterval(state.timer);
+      if (state.geminiSocket && state.geminiSocket.readyState === 1) {
+        state.geminiSocket.close(1000, 'PBX connection closed');
+      }
+    });
 
     return new Response(null, { status: 101, webSocket: pbx });
   }
