@@ -104,29 +104,74 @@ function encodeWsFrame(payloadBytes, opcode = 0x1, masked = true) {
   return frame;
 }
 
+function getGroqApiKeys(env) {
+  const keys = [];
+  const add = value => {
+    for (const key of String(value || '').split(',')) {
+      const trimmed = key.trim();
+      if (trimmed && !keys.includes(trimmed)) keys.push(trimmed);
+    }
+  };
+  add(env.GROQ_API_KEYS);
+  for (let i = 1; i <= 20; i++) add(env[`GROQ_API_KEY_${i}`]);
+  add(env.GROQ_API_KEY);
+  return keys;
+}
+
+function shouldTryNextGroqKey(status, detail) {
+  if ([401, 402, 403, 429, 500, 502, 503, 504].includes(status)) return true;
+  return /(?:credit|quota|rate.?limit|too many|insufficient|unauthori[zs]ed|invalid.*api.*key|bot.?check)/iu.test(detail);
+}
+
 async function searchWebWithGroq(query, env) {
-  if (!env.GROQ_API_KEY) throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסר GROQ_API_KEY).');
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.GROQ_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model: env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b',
-      messages: [
-        { role: 'system', content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם בקצרה, הבחן בין עובדות לאי-ודאות וכלול מקורות רלוונטיים.' },
-        { role: 'user', content: query }
-      ],
-      tools: [{ type: 'browser_search' }]
-    }),
-    signal: AbortSignal.timeout(30000)
-  });
-  const result = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(result?.error?.message || `Groq returned HTTP ${response.status}`);
-  const content = result?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) throw new Error('Groq returned an empty search result.');
-  return content.trim().slice(0, 12000);
+  const keys = getGroqApiKeys(env);
+  if (!keys.length) throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסרים GROQ_API_KEY או GROQ_API_KEYS).');
+
+  const failures = [];
+  for (let index = 0; index < keys.length; index++) {
+    let response;
+    let result;
+    try {
+      response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${keys[index]}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b',
+          messages: [
+            { role: 'system', content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם בקצרה, הבחן בין עובדות לאי-ודאות וכלול מקורות רלוונטיים.' },
+            { role: 'user', content: query }
+          ],
+          tools: [{ type: 'browser_search' }]
+        }),
+        signal: AbortSignal.timeout(30000)
+      });
+      result = await response.json().catch(() => null);
+    } catch (error) {
+      failures.push(`מפתח ${index + 1}: ${error.message}`);
+      continue;
+    }
+
+    if (response.ok) {
+      const content = result?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) {
+        failures.push(`מפתח ${index + 1}: Groq returned an empty search result`);
+        continue;
+      }
+      if (index > 0) console.log('Groq search succeeded with fallback key', index + 1);
+      return content.trim().slice(0, 12000);
+    }
+
+    const detail = result?.error?.message || `Groq returned HTTP ${response.status}`;
+    failures.push(`מפתח ${index + 1}: ${detail}`);
+    if (index === keys.length - 1 || !shouldTryNextGroqKey(response.status, detail)) {
+      throw new Error(detail);
+    }
+  }
+
+  throw new Error(`כל מפתחות Groq שנבדקו נכשלו: ${failures.join('; ')}`);
 }
 
 export default {
@@ -140,7 +185,7 @@ export default {
       hasAuthorization: Boolean(request.headers.get('Authorization'))
     });
     if (url.pathname === '/' ) return new Response('ok', { headers: { 'Content-Type': 'text/plain' } });
-    if (url.pathname === '/health') return Response.json({ ok: true, geminiConfigured: !!env.GEMINI_API_KEY, webSearchConfigured: !!env.GROQ_API_KEY });
+    if (url.pathname === '/health') return Response.json({ ok: true, geminiConfigured: !!env.GEMINI_API_KEY, webSearchConfigured: getGroqApiKeys(env).length > 0, groqApiKeyCount: getGroqApiKeys(env).length });
     if (url.pathname !== '/voice') return new Response('Not Found', { status: 404 });
 
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
