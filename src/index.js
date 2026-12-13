@@ -1,5 +1,3 @@
-import { connect } from 'cloudflare:sockets';
-
 const GEMINI_HOST = 'generativelanguage.googleapis.com';
 const GEMINI_PATH = '/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent';
 const PBX_FRAME_BYTES = 320;
@@ -151,7 +149,7 @@ export default {
     const state = {
       geminiReady: false,
       geminiClosed: false,
-      socketWriter: null,
+      geminiSocket: null,
       pbxQueue: [],
       aiSpeaking: false,
       droppingAudio: false,
@@ -199,10 +197,9 @@ export default {
       if (!state.timer) state.timer = setInterval(pumpPbx, PBX_FRAME_MS);
     };
 
-    const sendGeminiJson = async value => {
-      if (!state.geminiReady || !state.socketWriter) return;
-      const payload = new TextEncoder().encode(JSON.stringify(value));
-      await state.socketWriter.write(encodeWsFrame(payload, 0x1, true));
+    const sendGeminiJson = value => {
+      if (!state.geminiReady || !state.geminiSocket || state.geminiSocket.readyState !== 1) return;
+      state.geminiSocket.send(JSON.stringify(value));
     };
 
     const sendGeminiAudio = async bytes => {
