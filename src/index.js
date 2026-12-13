@@ -132,12 +132,23 @@ async function searchWebWithGroq(query, env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    console.log('request received', {
+      method: request.method,
+      host: url.host,
+      path: url.pathname,
+      upgrade: request.headers.get('Upgrade') || '',
+      hasAuthorization: Boolean(request.headers.get('Authorization'))
+    });
     if (url.pathname === '/' ) return new Response('ok', { headers: { 'Content-Type': 'text/plain' } });
     if (url.pathname === '/health') return Response.json({ ok: true, geminiConfigured: !!env.GEMINI_API_KEY, webSearchConfigured: !!env.GROQ_API_KEY });
     if (url.pathname !== '/voice') return new Response('Not Found', { status: 404 });
 
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Expected Upgrade: websocket', { status: 426 });
-    if (env.STREAM_SECRET && request.headers.get('Authorization') !== `******`) {
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      console.warn('rejected /voice request without WebSocket upgrade');
+      return new Response('Expected Upgrade: websocket', { status: 426 });
+    }
+    if (env.STREAM_SECRET && request.headers.get('Authorization') !== `Bearer ${env.STREAM_SECRET}`) {
+      console.warn('rejected /voice WebSocket: invalid Authorization header');
       return new Response('Unauthorized', { status: 401 });
     }
 
@@ -145,6 +156,7 @@ export default {
     const pbx = pair[0];
     const server = pair[1];
     server.accept();
+    console.log('PBX WebSocket accepted');
 
     const state = {
       geminiReady: false,
@@ -216,7 +228,7 @@ export default {
       }
 
       try {
-        const endpoint = `wss://${GEMINI_HOST}${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+        const endpoint = `https://${GEMINI_HOST}${GEMINI_PATH}?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
         const response = await fetch(endpoint, {
           headers: {
             Upgrade: 'websocket',
@@ -342,6 +354,7 @@ export default {
       try { message = JSON.parse(event.data); } catch { return; }
       if (message.type === 'start') {
         state.call.callId = String(message.callId || crypto.randomUUID());
+        console.log(state.call.callId, 'PBX start event received');
         ctx.waitUntil(openGemini());
       } else if (message.type === 'dtmf') {
         await sendGeminiJson({ clientContent: { turns: [{ role: 'user', parts: [{ text: `המתקשר הקיש את המקש ${String(message.digit || '').slice(0, 1)}.` }] }], turnComplete: true } });
